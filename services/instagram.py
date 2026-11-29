@@ -1,7 +1,11 @@
 import asyncio
 import logging
+import os
 import re
+import signal
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -10,6 +14,7 @@ import aiohttp
 from config import RAPIDAPI_KEY, RAPIDAPI_FALLBACK_KEY
 from services.downloader import download_media
 from services.http_download import save_response
+from services.youtube import _yoinku
 
 
 log = logging.getLogger(__name__)
@@ -140,6 +145,42 @@ async def _download_instagram_looter(url: str) -> str:
     raise ValueError("Instagram Looter found no usable media")
 
 
+
+async def _download_reel_with_deadline(url):
+    downloads = Path("downloads")
+    downloads.mkdir(exist_ok=True)
+    project = Path(__file__).resolve().parents[1]
+    with TemporaryDirectory(dir=downloads) as temp:
+        work = Path(temp).resolve()
+        # Isolate the blocking extractor and its child processes so timed-out downloads can be stopped.
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from services.downloader import download_sync; print(download_sync(sys.argv[2]))",
+            str(project), url, cwd=work, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=20)
+        except (TimeoutError, asyncio.CancelledError):
+            if process.returncode is None:
+                try:
+                    if os.name == "posix":
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
+            raise
+        if process.returncode != 0:
+            raise ValueError("Instagram Reel download failed")
+        path = (work / stdout.decode().strip()).resolve()
+        if not path.is_relative_to(work) or not path.is_file() or _media_suffix(path) not in VIDEO_SUFFIXES:
+            raise ValueError("Instagram Reel did not return a video")
+        return str(path.replace(downloads / f"ig_{uuid4().hex}{path.suffix}"))
+
+
 async def download_instagram(url: str) -> str:
     match = REEL_PATH.fullmatch(urlsplit(url).path)
     if match:
@@ -154,6 +195,19 @@ async def download_instagram(url: str) -> str:
                 log.warning("%s failed with HTTP %s", provider.__name__, exc.status)
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
                 log.warning("%s failed (%s)", provider.__name__, type(exc).__name__)
+
+    key = os.getenv("YOINKU_API_KEY")
+    if match and key:
+        try:
+            return await _download_reel_with_deadline(url)
+        except (OSError, TimeoutError, ValueError) as exc:
+            log.warning("Direct Instagram Reel download failed (%s); trying Yoinku", type(exc).__name__)
+        async with asyncio.timeout(45):
+            path = Path(await _yoinku(url, key, prefix="instagram", max_height=1920))
+        if _media_suffix(path) in VIDEO_SUFFIXES:
+            return str(path)
+        path.unlink(missing_ok=True)
+        raise ValueError("Yoinku did not return a video")
 
     path = await download_media(url)
     if match and not path.lower().endswith(tuple(VIDEO_SUFFIXES)):

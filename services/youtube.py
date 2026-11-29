@@ -43,25 +43,25 @@ async def _request(session, endpoint, params, key):
                 raise RuntimeError('Yoinku request failed')
             return data
 
-def _format(info):
+def _format(info, max_height=720):
     formats = [f for f in info.get('data', {}).get('formats', [])
                if f.get('container') == 'mp4' and f.get('hasVideo')
-               and f.get('hasAudio') and 0 < (f.get('height') or 0) <= 720]
+               and f.get('hasAudio') and 0 < (f.get('height') or 0) <= max_height]
     if not formats:
         raise RuntimeError('No MP4 format with audio available')
     return max(formats, key=lambda f: f['height'])['id']
 
-async def _yoinku(url, key):
+async def _yoinku(url, key, *, prefix='youtube', max_height=720):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=180)) as session:
         info = await _request(session, '/info', {'url': url}, key)
         result = await _request(session, '/download',
-                                {'url': url, 'format': _format(info)}, key)
+                                {'url': url, 'format': _format(info, max_height)}, key)
         media_url = result.get('url', '')
         parsed = urlsplit(media_url)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username:
             raise RuntimeError('Invalid Yoinku download URL')
         os.makedirs('downloads', exist_ok=True)
-        path = f'downloads/youtube_{uuid4().hex}.mp4'
+        path = f'downloads/{prefix}_{uuid4().hex}.mp4'
         # Do not forward API credentials to the file host.
         async with session.get(media_url) as response:
             if response.content_length and response.content_length > MAX_MEDIA_BYTES:
