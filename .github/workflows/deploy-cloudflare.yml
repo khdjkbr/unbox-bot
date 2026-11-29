@@ -3,7 +3,7 @@ name: Deploy Khoji to the shared container
 on:
   push:
     branches:
-      - codex/khoji-reel-fixes
+      - main
 
 permissions:
   contents: read
@@ -48,7 +48,7 @@ jobs:
               ;;
           esac
 
-          tip=$(git ls-remote origin refs/heads/codex/khoji-reel-fixes | cut -f1)
+          tip=$(git ls-remote origin refs/heads/main | cut -f1)
           if [[ "$tip" != "$GITHUB_SHA" ]]; then
             echo 'A newer push superseded this revision.'
             exit 0
