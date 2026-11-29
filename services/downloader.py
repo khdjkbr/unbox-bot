@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import shutil
 import tempfile
@@ -62,4 +63,14 @@ def download_sync(url: str, *, format_selector: str = DEFAULT_FORMAT) -> str:
 
 
 async def download_media(url: str, *, format_selector: str = DEFAULT_FORMAT) -> str:
-    return await asyncio.to_thread(download_sync, url, format_selector=format_selector)
+    download = asyncio.create_task(asyncio.to_thread(download_sync, url, format_selector=format_selector))
+    try:
+        return await asyncio.shield(download)
+    except asyncio.CancelledError:
+        # The worker thread can still finish the download after its caller is cancelled.
+        try:
+            path = await download
+            Path(path).unlink(missing_ok=True)
+        except Exception:
+            logging.debug("Cancelled download did not produce a removable media file.", exc_info=True)
+        raise

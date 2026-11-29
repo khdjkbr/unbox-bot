@@ -1,6 +1,7 @@
 import os
 import asyncio
-from contextlib import suppress
+from contextlib import ExitStack, suppress
+from pathlib import Path
 from services.links import extract_link
 import logging
 from aiogram import Router, F, types
@@ -14,7 +15,7 @@ from services.facebook import download_facebook
 from services.twitter import download_twitter
 from services.youtube import download_youtube
 from services.database import add_user, increment_download, get_user_and_global_stats
-from services.converter import convert_for_ios
+from services.converter import convert_for_ios, video_dimensions
 
 router = Router()
 
@@ -28,6 +29,13 @@ async def report_download_error(message, progress, text):
             # The progress message can be removed while the bot downloads.
             pass
     await message.answer(text)
+
+
+def remove_download(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        logging.warning("Could not remove a temporary media file.", exc_info=True)
 
 
 # Shaxsiy va umumiy statistikani faqat LICHKADA yuborish
@@ -78,52 +86,64 @@ async def handle_links(message: Message):
             )
             return
 
-    file_path = None
     progress = None
     try:
         if message.chat.type == "private":
             progress = await message.answer("⏳ Havola qabul qilindi, video yuklanmoqda…")
         await message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
-        if platform == "youtube":
-            file_path = await download_youtube(url)
-        elif platform == "tiktok":
-            file_path = await download_tiktok(url)
-        elif platform == "facebook":
-            file_path = await download_facebook(url)
-        elif platform == "twitter":
-            file_path = await download_twitter(url)
-        else:
-            file_path = await download_instagram(url)
-        
-        reply_parameters = types.ReplyParameters(
-            message_id=message.message_id, allow_sending_without_reply=True
-        )
-        # Agar rasm (foto-stories) bo'lsa:
-        if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
-            photo_file = types.FSInputFile(file_path)
-            await message.answer_photo(
-                photo=photo_file, caption=PROMO_CAPTION, parse_mode="HTML",
-                reply_parameters=reply_parameters,
-            )
-        else:
-            # Agar video bo'lsa: iPhone uchun H.264 formatlash
-            file_path = await asyncio.to_thread(convert_for_ios, file_path)
+        with ExitStack() as cleanup:
+            if platform == "youtube":
+                file_path = await download_youtube(url)
+            elif platform == "tiktok":
+                file_path = await download_tiktok(url)
+            elif platform == "facebook":
+                file_path = await download_facebook(url)
+            elif platform == "twitter":
+                file_path = await download_twitter(url)
+            else:
+                file_path = await download_instagram(url)
+            cleanup.callback(remove_download, file_path)
 
-            file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-            if file_size_mb > 50:
-                await report_download_error(
-                    message, progress, "❌ Fayl hajmi Telegram cheklovidan (50 MB) oshib ketdi."
+            reply_parameters = types.ReplyParameters(
+                message_id=message.message_id, allow_sending_without_reply=True
+            )
+            # Agar rasm (foto-stories) bo'lsa:
+            if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+                photo_file = types.FSInputFile(file_path)
+                await message.answer_photo(
+                    photo=photo_file, caption=PROMO_CAPTION, parse_mode="HTML",
+                    reply_parameters=reply_parameters,
                 )
-                return
+            else:
+                # Agar video bo'lsa: iPhone uchun H.264 formatlash
+                source_path = file_path
+                conversion = asyncio.create_task(asyncio.to_thread(convert_for_ios, source_path))
+                try:
+                    file_path = await asyncio.shield(conversion)
+                except asyncio.CancelledError:
+                    file_path = await conversion
+                    raise
+                finally:
+                    if file_path != source_path:
+                        cleanup.callback(remove_download, file_path)
 
-            video_file = types.FSInputFile(file_path)
-            await message.answer_video(
-                video=video_file,
-                caption=PROMO_CAPTION,
-                parse_mode="HTML",
-                reply_parameters=reply_parameters,
-                supports_streaming=True,
-            )
+                file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
+                if file_size_mb > 50:
+                    await report_download_error(
+                        message, progress, "❌ Fayl hajmi Telegram cheklovidan (50 MB) oshib ketdi."
+                    )
+                    return
+
+                dimensions = await asyncio.to_thread(video_dimensions, file_path)
+                video_file = types.FSInputFile(file_path)
+                await message.answer_video(
+                    video=video_file,
+                    caption=PROMO_CAPTION,
+                    parse_mode="HTML",
+                    reply_parameters=reply_parameters,
+                    supports_streaming=True,
+                    **dimensions,
+                )
 
         if user_id:
             increment_download(user_id)
@@ -139,7 +159,3 @@ async def handle_links(message: Message):
         await report_download_error(
             message, progress, "❌ Yuklab bo‘lmadi. Havola ochiq va to‘g‘ri ekanini tekshiring."
         )
-
-    finally:
-        if file_path and os.path.isfile(file_path):
-            os.remove(file_path)

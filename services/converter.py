@@ -1,3 +1,5 @@
+import json
+from fractions import Fraction
 import os
 import subprocess
 import logging
@@ -31,8 +33,6 @@ def convert_for_ios(input_path: str) -> str:
     try:
         result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-            if os.path.exists(input_path) and input_path != output_path:
-                os.remove(input_path)
             return output_path
     except Exception as e:
         logging.warning(f"iOS konvertatsiyada xatolik: {e}")
@@ -40,3 +40,30 @@ def convert_for_ios(input_path: str) -> str:
     if os.path.exists(output_path):
         os.remove(output_path)
     return input_path
+
+
+def video_dimensions(path: str) -> dict:
+    """Find display dimensions for Telegram's inline video preview."""
+    try:
+        output = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-select_streams", "V:0",
+                "-show_entries", "stream=width,height,sample_aspect_ratio:stream_side_data=rotation:stream_tags=rotate",
+                "-of", "json", path,
+            ],
+            capture_output=True, text=True, timeout=10, check=True,
+        )
+        stream = json.loads(output.stdout)["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+        aspect = stream.get("sample_aspect_ratio", "1:1")
+        if aspect not in ("N/A", "0:1"):
+            width = round(width * Fraction(aspect.replace(":", "/")))
+        rotation = next((item["rotation"] for item in stream.get("side_data_list", []) if "rotation" in item),
+                        stream.get("tags", {}).get("rotate", 0))
+        if abs(int(rotation)) % 180 == 90:
+            width, height = height, width
+        if width > 0 and height > 0:
+            return {"width": width, "height": height}
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
+        logging.warning("Could not determine Telegram video dimensions.")
+    return {}
