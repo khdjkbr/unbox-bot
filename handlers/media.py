@@ -105,12 +105,11 @@ async def handle_links(message: Message):
         message_id=message.message_id, allow_sending_without_reply=True,
     )
     progress = None
-    if message.chat.type == "private":
-        with suppress(TelegramAPIError, TimeoutError):
-            async with asyncio.timeout(1.5):
-                progress = await message.answer(
-                    "📥 Fayl manbadan yuklab olinmoqda…", reply_parameters=reply_parameters,
-                )
+    with suppress(TelegramAPIError, TimeoutError):
+        async with asyncio.timeout(1.5):
+            progress = await message.answer(
+                "📥 Fayl manbadan yuklab olinmoqda…", reply_parameters=reply_parameters,
+            )
 
     failure = "❌ Faylni yuklab olib bo‘lmadi. Havola ochiq va to‘g‘ri ekanini tekshiring."
     try:
@@ -167,7 +166,7 @@ async def handle_links(message: Message):
 
             upload_status = f"{download_status}\n{preparation_status}"
             await update_progress(progress, f"{upload_status}📤 Telegramga yuborilmoqda…")
-            if message.chat.type != "private":
+            if progress is None and message.chat.type != "private":
                 with suppress(TelegramAPIError, TimeoutError):
                     async with asyncio.timeout(1.5):
                         await message.bot.send_chat_action(

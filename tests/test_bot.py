@@ -165,6 +165,42 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("⚙️ Video tayyorlandi (", status_updates[1])
             self.assertIn("📤 Telegramga yuborilmoqda", status_updates[1])
 
+    async def test_group_progress_replies_to_link_and_disappears_after_upload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "video.mp4"
+            path.write_bytes(b"video")
+            progress = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+            message = SimpleNamespace(
+                text="https://www.instagram.com/reel/test/", caption=None, message_id=42,
+                from_user=None, sender_chat=None, chat=SimpleNamespace(id=-100123, type="supergroup"),
+                bot=SimpleNamespace(send_chat_action=AsyncMock()),
+                answer=AsyncMock(return_value=progress),
+            )
+
+            async def download(url):
+                message.answer.assert_awaited_once()
+                self.assertIn("yuklab olinmoqda", message.answer.await_args.args[0])
+                self.assertEqual(message.answer.await_args.kwargs["reply_parameters"].message_id, 42)
+                return str(path)
+
+            async def upload(**kwargs):
+                progress.edit_text.assert_awaited_once()
+                self.assertIn("Telegramga yuborilmoqda", progress.edit_text.await_args.args[0])
+                self.assertEqual(kwargs["reply_parameters"].message_id, 42)
+                progress.delete.assert_not_awaited()
+
+            message.answer_video = AsyncMock(side_effect=upload)
+            with (
+                patch.object(media, "download_instagram", side_effect=download),
+                patch.object(media, "prepare_video", return_value=(str(path), {}, True)),
+            ):
+                await media.handle_links(message)
+
+            message.answer_video.assert_awaited_once()
+            message.bot.send_chat_action.assert_not_awaited()
+            progress.delete.assert_awaited_once()
+            self.assertFalse(path.exists())
+
     async def test_rate_limited_progress_edit_does_not_abort_delivery(self):
         progress = SimpleNamespace(edit_text=AsyncMock(side_effect=TelegramRetryAfter(
             method=EditMessageText(text="progress"), message="slow down", retry_after=30,
