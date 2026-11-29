@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yt_dlp
 from yt_dlp.postprocessor import PostProcessor
@@ -24,6 +25,7 @@ class CaptureFile(PostProcessor):
 
 
 def download_sync(url: str, *, format_selector: str = DEFAULT_FORMAT) -> str:
+    host = urlsplit(url).hostname or ""
     os.makedirs('downloads', exist_ok=True)
     folder = tempfile.mkdtemp(prefix='media_', dir='downloads')
     capture = CaptureFile()
@@ -41,6 +43,8 @@ def download_sync(url: str, *, format_selector: str = DEFAULT_FORMAT) -> str:
         'quiet': True,
         'noprogress': True,
     }
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        options.update(socket_timeout=8, retries=1, fragment_retries=1, extractor_retries=1)
     if os.getenv('YTDLP_COOKIES_FILE'):
         # yt-dlp writes its cookie jar on exit; Render secrets may be read-only.
         cookie_source = os.environ['YTDLP_COOKIES_FILE']
