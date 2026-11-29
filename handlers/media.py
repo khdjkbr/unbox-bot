@@ -6,7 +6,7 @@ from time import monotonic
 from services.links import extract_link
 import logging
 from aiogram import Router, F, types
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import Message
 from config import CHANNEL_USERNAME, PROMO_CAPTION
 from services.subscription import check_subscription, get_sub_keyboard
@@ -19,6 +19,19 @@ from services.database import add_user, increment_download, get_user_and_global_
 from services.converter import TELEGRAM_UPLOAD_LIMIT, prepare_video
 
 router = Router()
+
+
+async def update_progress(progress, text):
+    if progress:
+        # Status edits have a short deadline so a slow edit cannot stall the transfer.
+        with suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(1.5):
+                await progress.edit_text(text)
+
+
+async def prepare_with_timing(path):
+    prepared = await asyncio.to_thread(prepare_video, path)
+    return prepared, monotonic()
 
 
 async def report_download_error(message, progress, text):
@@ -88,11 +101,19 @@ async def handle_links(message: Message):
             )
             return
 
+    reply_parameters = types.ReplyParameters(
+        message_id=message.message_id, allow_sending_without_reply=True,
+    )
     progress = None
+    if message.chat.type == "private":
+        with suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(1.5):
+                progress = await message.answer(
+                    "📥 Fayl manbadan yuklab olinmoqda…", reply_parameters=reply_parameters,
+                )
+
+    failure = "❌ Faylni yuklab olib bo‘lmadi. Havola ochiq va to‘g‘ri ekanini tekshiring."
     try:
-        if message.chat.type == "private":
-            progress = await message.answer("⏳ Havola qabul qilindi, video yuklanmoqda…")
-        await message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
         with ExitStack() as cleanup:
             started_at = monotonic()
             if platform == "youtube":
@@ -108,62 +129,77 @@ async def handle_links(message: Message):
             downloaded_at = monotonic()
             cleanup.callback(remove_download, file_path)
 
-            reply_parameters = types.ReplyParameters(
-                message_id=message.message_id, allow_sending_without_reply=True
-            )
-            # Agar rasm (foto-stories) bo'lsa:
-            if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
-                photo_file = types.FSInputFile(file_path)
-                upload_at = monotonic()
-                await message.answer_photo(
-                    photo=photo_file, caption=PROMO_CAPTION, parse_mode="HTML",
-                    reply_parameters=reply_parameters,
-                )
-            else:
+            download_seconds = downloaded_at - started_at
+            download_status = f"✅ Yuklab olindi ({download_seconds:.1f} soniya)"
+            is_photo = file_path.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
+            preparation_status = ""
+            preparation_seconds = 0
+            if not is_photo:
+                failure = "❌ Videoni yuborish uchun tayyorlab bo‘lmadi."
                 source_path = file_path
-                preparation = asyncio.create_task(asyncio.to_thread(prepare_video, source_path))
+                preparation = asyncio.create_task(prepare_with_timing(source_path))
                 try:
-                    file_path, dimensions, streaming = await asyncio.shield(preparation)
+                    if progress:
+                        done, _ = await asyncio.wait({preparation}, timeout=1)
+                        if not done:
+                            await update_progress(
+                                progress, f"{download_status}\n⚙️ Video Telegram uchun tayyorlanmoqda…",
+                            )
+                    (file_path, dimensions, streaming), prepared_at = await asyncio.shield(preparation)
                 except asyncio.CancelledError:
-                    file_path, _, _ = await preparation
+                    (file_path, _, _), _ = await preparation
                     raise
                 finally:
                     if file_path != source_path:
                         cleanup.callback(remove_download, file_path)
 
+                preparation_seconds = prepared_at - downloaded_at
                 if os.path.getsize(file_path) > TELEGRAM_UPLOAD_LIMIT:
                     await report_download_error(
                         message, progress, "❌ Fayl hajmi Telegram cheklovidan (50 MB) oshib ketdi."
                     )
                     return
 
-                video_file = types.FSInputFile(file_path)
-                upload_at = monotonic()
-                await message.answer_video(
-                    video=video_file,
-                    caption=PROMO_CAPTION,
-                    parse_mode="HTML",
-                    reply_parameters=reply_parameters,
-                    supports_streaming=streaming,
-                    **dimensions,
-                )
+                if file_path == source_path and streaming:
+                    preparation_status = f"🎬 Asl video tekshirildi ({preparation_seconds:.1f} soniya)\n"
+                else:
+                    preparation_status = f"⚙️ Video tayyorlandi ({preparation_seconds:.1f} soniya)\n"
 
-        logging.info(
-            "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload/cleanup %.2fs)",
-            platform, started_at - received_at, downloaded_at - started_at,
-            upload_at - downloaded_at, monotonic() - upload_at,
-        )
-        if user_id:
-            increment_download(user_id)
-        
-        # Statistikani yuborish (faqat lichkada)
-        if user_id:
-            await send_stats_post(message, user_id)
-        if progress:
-            with suppress(TelegramBadRequest):
-                await progress.delete()
+            upload_status = f"{download_status}\n{preparation_status}"
+            await update_progress(progress, f"{upload_status}📤 Telegramga yuborilmoqda…")
+            if message.chat.type != "private":
+                with suppress(TelegramAPIError, TimeoutError):
+                    async with asyncio.timeout(1.5):
+                        await message.bot.send_chat_action(
+                            chat_id=message.chat.id, action="upload_photo" if is_photo else "upload_video",
+                        )
+
+            failure = "❌ Fayl yuklab olindi, ammo Telegramga yuborib bo‘lmadi."
+            file = types.FSInputFile(file_path)
+            upload_at = monotonic()
+            if is_photo:
+                await message.answer_photo(
+                    photo=file, caption=PROMO_CAPTION, parse_mode="HTML", reply_parameters=reply_parameters,
+                )
+            else:
+                await message.answer_video(
+                    video=file, caption=PROMO_CAPTION, parse_mode="HTML", reply_parameters=reply_parameters,
+                    supports_streaming=streaming, **dimensions,
+                )
+            upload_seconds = monotonic() - upload_at
     except Exception:
-        logging.exception("Media download/upload failed: platform=%s", platform)
-        await report_download_error(
-            message, progress, "❌ Yuklab bo‘lmadi. Havola ochiq va to‘g‘ri ekanini tekshiring."
-        )
+        logging.exception("Media download/preparation/upload failed: platform=%s", platform)
+        await report_download_error(message, progress, failure)
+        return
+
+    logging.info(
+        "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload %.2fs)",
+        platform, started_at - received_at, download_seconds, preparation_seconds, upload_seconds,
+    )
+    await update_progress(progress, f"{upload_status}✅ Telegramga yuborildi ({upload_seconds:.1f} soniya)")
+    if user_id:
+        try:
+            increment_download(user_id)
+        except Exception:
+            logging.exception("Could not count a completed download.")
+        await send_stats_post(message, user_id)

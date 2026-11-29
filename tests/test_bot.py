@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import EditMessageText
 
 from handlers import media
@@ -65,7 +65,9 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(media, 'increment_download') as increment:
                 await media.handle_links(message)
                 increment.assert_not_called()
-                progress.edit_text.assert_awaited_once()
+                self.assertEqual(progress.edit_text.await_count, 2)
+                self.assertIn("📤 Telegramga yuborilmoqda", progress.edit_text.await_args_list[0].args[0])
+                self.assertIn("Telegramga yuborib", progress.edit_text.await_args.args[0])
                 sent = message.answer_video.await_args.kwargs
                 self.assertEqual(sent['video'].path, str(path))
                 self.assertTrue(sent['supports_streaming'])
@@ -128,7 +130,11 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(source.exists())
                 self.assertFalse(converted.exists())
 
-            progress = SimpleNamespace(delete=AsyncMock())
+            async def prepare_video(path):
+                await asyncio.sleep(1.05)
+                return (str(converted), {"width": 720, "height": 1280}, True), media.monotonic()
+
+            progress = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
             message = SimpleNamespace(
                 text="https://www.instagram.com/reel/test/", caption=None, message_id=10,
                 from_user=SimpleNamespace(id=123, username="tester"),
@@ -140,14 +146,30 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(media, "add_user"),
                 patch.object(media, "check_subscription", AsyncMock(return_value=True)),
                 patch.object(media, "download_instagram", AsyncMock(return_value=str(source))),
-                patch.object(media, "prepare_video", return_value=(str(converted), {"width": 720, "height": 1280}, True)) as prepare,
+                patch.object(media, "prepare_with_timing", side_effect=prepare_video) as prepare,
                 patch.object(media, "increment_download", side_effect=count_download) as increment,
                 patch.object(media, "send_stats_post", AsyncMock()),
             ):
                 await media.handle_links(message)
-            prepare.assert_called_once_with(str(source))
+            prepare.assert_awaited_once_with(str(source))
             increment.assert_called_once_with(123)
-            progress.delete.assert_awaited_once()
+            progress.delete.assert_not_awaited()
+            initial_status = message.answer.await_args.args[0]
+            self.assertIn("📥 Fayl manbadan yuklab olinmoqda", initial_status)
+            status_updates = [call.args[0] for call in progress.edit_text.await_args_list]
+            self.assertEqual(len(status_updates), 3)
+            self.assertIn("✅ Yuklab olindi (", status_updates[0])
+            self.assertIn("⚙️ Video Telegram uchun tayyorlanmoqda", status_updates[0])
+            self.assertIn("⚙️ Video tayyorlandi (", status_updates[1])
+            self.assertIn("📤 Telegramga yuborilmoqda", status_updates[1])
+            self.assertIn("✅ Telegramga yuborildi (", status_updates[2])
+
+    async def test_rate_limited_progress_edit_does_not_abort_delivery(self):
+        progress = SimpleNamespace(edit_text=AsyncMock(side_effect=TelegramRetryAfter(
+            method=EditMessageText(text="progress"), message="slow down", retry_after=30,
+        )))
+        await media.update_progress(progress, "uploading")
+        progress.edit_text.assert_awaited_once_with("uploading")
 
     def test_streamable_mp4_keeps_source_bytes_and_uses_display_dimensions(self):
         stream = {
