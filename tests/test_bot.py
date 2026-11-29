@@ -61,12 +61,14 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(media, 'add_user'), \
                  patch.object(media, 'check_subscription', AsyncMock(return_value=True)), \
                  patch.object(media, 'download_instagram', AsyncMock(return_value=str(path))), \
-                 patch.object(media, 'convert_for_ios', return_value=str(path)), \
+                 patch.object(media, 'prepare_video', return_value=(str(path), {}, True)), \
                  patch.object(media, 'increment_download') as increment:
                 await media.handle_links(message)
                 increment.assert_not_called()
                 progress.edit_text.assert_awaited_once()
                 sent = message.answer_video.await_args.kwargs
+                self.assertEqual(sent['video'].path, str(path))
+                self.assertTrue(sent['supports_streaming'])
                 self.assertEqual(sent['parse_mode'], 'HTML')
                 self.assertEqual(sent['reply_parameters'].message_id, 10)
                 self.assertTrue(sent['reply_parameters'].allow_sending_without_reply)
@@ -138,22 +140,72 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(media, "add_user"),
                 patch.object(media, "check_subscription", AsyncMock(return_value=True)),
                 patch.object(media, "download_instagram", AsyncMock(return_value=str(source))),
-                patch.object(media, "convert_for_ios", return_value=str(converted)),
-                patch.object(media, "video_dimensions", return_value={"width": 720, "height": 1280}) as probe,
+                patch.object(media, "prepare_video", return_value=(str(converted), {"width": 720, "height": 1280}, True)) as prepare,
                 patch.object(media, "increment_download", side_effect=count_download) as increment,
                 patch.object(media, "send_stats_post", AsyncMock()),
             ):
                 await media.handle_links(message)
-            probe.assert_called_once_with(str(converted))
+            prepare.assert_called_once_with(str(source))
             increment.assert_called_once_with(123)
             progress.delete.assert_awaited_once()
 
-    def test_dimensions_use_display_ratio_and_rotation(self):
-        stream = {"width": 720, "height": 576, "sample_aspect_ratio": "16:15",
-                  "side_data_list": [{"rotation": -90}]}
-        result = SimpleNamespace(stdout=json.dumps({"streams": [stream]}))
-        with patch.object(converter.subprocess, "run", return_value=result):
-            self.assertEqual(converter.video_dimensions("video.mp4"), {"width": 576, "height": 768})
+    def test_streamable_mp4_keeps_source_bytes_and_uses_display_dimensions(self):
+        stream = {
+            "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "level": 31,
+            "width": 720, "height": 576, "sample_aspect_ratio": "16:15",
+            "side_data_list": [{"rotation": -90}],
+        }
+        result = SimpleNamespace(stdout=json.dumps({
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "tags": {"major_brand": "isom"}},
+            "streams": [stream, {"codec_type": "audio", "codec_name": "aac"}],
+        }))
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            original = bytes.fromhex("00000008") + b"ftyp" + bytes.fromhex("00000008") + b"moov"
+            original += bytes.fromhex("0000000d") + b"mdatvideo"
+            source.write_bytes(original)
+            with patch.object(converter.subprocess, "run", return_value=result) as run:
+                prepared = converter.prepare_video(str(source))
+            self.assertEqual(prepared, (str(source), {"width": 576, "height": 768}, True))
+            self.assertEqual(list(Path(folder).iterdir()), [source])
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0][0], "ffprobe")
+
+    def test_fallback_remuxes_compatible_streams_and_encodes_incompatible_video(self):
+        stream = {
+            "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "level": 31,
+            "width": 720, "height": 1280,
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            # Media data comes before the MP4 index, so the original needs fast start.
+            source.write_bytes(bytes.fromhex("00000008") + b"mdat" + bytes.fromhex("00000008") + b"moov")
+
+            def run_command(args, **kwargs):
+                if args[0] == "ffprobe":
+                    return SimpleNamespace(stdout=json.dumps({
+                        "format": {"format_name": "mp4"},
+                        "streams": [stream, {"codec_type": "audio", "codec_name": audio_codec}],
+                    }))
+                Path(args[-1]).write_bytes(b"prepared video")
+                return SimpleNamespace(returncode=0)
+
+            for codec, audio_codec, video_encoder, audio_encoder in (
+                ("h264", "aac", "copy", "copy"),
+                ("h264", "opus", "copy", "aac"),
+                ("hevc", "aac", "libx264", "aac"),
+            ):
+                with self.subTest(codec=codec, audio=audio_codec):
+                    stream["codec_name"] = codec
+                    with patch.object(converter.subprocess, "run", side_effect=run_command) as run:
+                        path, dimensions, streaming = converter.prepare_video(str(source))
+                    self.assertNotEqual(path, str(source))
+                    self.assertEqual(dimensions, {"width": 720, "height": 1280})
+                    self.assertTrue(streaming)
+                    command = run.call_args_list[1].args[0]
+                    self.assertEqual(command[command.index("-c:v") + 1], video_encoder)
+                    self.assertEqual(command[command.index("-c:a") + 1], audio_encoder)
 
     async def test_cancelled_extraction_removes_late_download(self):
         with tempfile.TemporaryDirectory() as folder:

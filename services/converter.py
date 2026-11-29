@@ -1,68 +1,91 @@
 import json
-from fractions import Fraction
+import logging
 import os
 import subprocess
-import logging
+from fractions import Fraction
 
 
 TELEGRAM_UPLOAD_LIMIT = 50 * 1024 * 1024
 
 
-def _can_remux(input_path):
+def _probe(path):
     try:
-        if os.path.getsize(input_path) >= TELEGRAM_UPLOAD_LIMIT:
-            return False
         output = subprocess.run(
             [
                 "ffprobe", "-v", "error", "-show_entries",
-                "stream=codec_type,codec_name,pix_fmt,level:stream_disposition=attached_pic",
-                "-of", "json", input_path,
+                "stream=codec_type,codec_name,pix_fmt,level,width,height,sample_aspect_ratio:"
+                "stream_side_data=rotation:stream_tags=rotate:stream_disposition=attached_pic:"
+                "format=format_name:format_tags=major_brand",
+                "-of", "json", path,
             ],
             capture_output=True, text=True, timeout=8, check=True,
         )
-        streams = json.loads(output.stdout)["streams"]
+        info = json.loads(output.stdout)
+        streams = info["streams"]
         video = next(
-            stream for stream in streams
-            if stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")
+            (stream for stream in streams
+             if stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")),
+            {},
         )
-        audio = next((stream for stream in streams if stream.get("codec_type") == "audio"), None)
-        return (
-            video.get("codec_name") == "h264" and video.get("pix_fmt") == "yuv420p"
-            and 0 < int(video.get("level", 0)) <= 42
-            and (audio is None or audio.get("codec_name") == "aac")
+        audio = [stream.get("codec_name") for stream in streams if stream.get("codec_type") == "audio"]
+        return info.get("format", {}), video, audio
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        logging.warning("Could not inspect the video for Telegram.")
+        return {}, {}, []
+
+
+def _display_dimensions(stream):
+    try:
+        width, height = int(stream["width"]), int(stream["height"])
+        aspect = stream.get("sample_aspect_ratio", "1:1")
+        if aspect not in ("N/A", "0:1"):
+            width = round(width * Fraction(aspect.replace(":", "/")))
+        rotation = next(
+            (item["rotation"] for item in stream.get("side_data_list", []) if "rotation" in item),
+            stream.get("tags", {}).get("rotate", 0),
         )
-    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, StopIteration):
-        return False
+        if abs(int(rotation)) % 180 == 90:
+            width, height = height, width
+        if width > 0 and height > 0:
+            return {"width": width, "height": height}
+    except (ValueError, KeyError, TypeError, ZeroDivisionError):
+        logging.warning("Could not determine Telegram video dimensions.")
+    return {}
 
 
-def convert_for_ios(input_path: str) -> str:
-    """
-    Asl proporsiyani (9:16 vertikal, 16:9 gorizontal, 1:1 kvadrat) 100% buzmasdan saqlaydi
-    va iPhone (iOS) hamda barcha smartfonlarda muammosiz ijro etilishini ta'minlaydi.
-    """
-    if not input_path or not os.path.exists(input_path):
-        return input_path
+def _has_fast_start(path, file_size):
+    # Telegram can stream the original MP4 when its index precedes the media data.
+    with open(path, "rb") as video:
+        while (offset := video.tell()) + 8 <= file_size:
+            header = video.read(8)
+            atom, size = header[4:], int.from_bytes(header[:4], "big")
+            if size == 1:
+                size = int.from_bytes(video.read(8), "big")
+            if size < video.tell() - offset or offset + size > file_size:
+                return False
+            if atom == b"moov":
+                return True
+            if atom == b"mdat":
+                return False
+            video.seek(offset + size)
+    return False
 
-    output_path = input_path.rsplit(".", 1)[0] + "_ios.mp4"
 
+def _convert_video(path, copy_video, copy_audio):
+    output_path = os.path.splitext(path)[0] + "_ios.mp4"
     encoding = [
-        "-vf", "scale='trunc(min(720,iw)/2)*2':-2",  # Asl proporsiyani saqlaydi, 1:1 ga o'zgartirmaydi
-        "-c:v", "libx264",
-        "-profile:v", "main",
-        "-level", "3.1",
-        "-preset", "veryfast",
-        "-crf", "24",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-threads", "1",
+        "-vf", "scale='trunc(min(720,iw)/2)*2':-2",
+        "-c:v", "libx264", "-profile:v", "main", "-level", "3.1",
+        "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", "-threads", "1",
     ]
-    encodings = [encoding]
-    if _can_remux(input_path):
-        encodings.insert(0, ["-map", "0:V:0", "-map", "0:a:0?", "-c", "copy"])
+    modes = [encoding]
+    if copy_video:
+        audio_options = ["-c:a", "copy"] if copy_audio else ["-c:a", "aac", "-b:a", "128k"]
+        modes.insert(0, ["-map", "0:V:0", "-map", "0:a:0?", "-c:v", "copy", *audio_options])
 
-    for options in encodings:
-        cmd = ["ffmpeg", "-y", "-i", input_path, *options, "-movflags", "+faststart", output_path]
+    for options in modes:
+        cmd = ["ffmpeg", "-y", "-i", path, *options, "-movflags", "+faststart", output_path]
         try:
             result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
             if result.returncode == 0 and os.path.exists(output_path):
@@ -74,31 +97,35 @@ def convert_for_ios(input_path: str) -> str:
 
     if os.path.exists(output_path):
         os.remove(output_path)
-    return input_path
+    return path
 
 
-def video_dimensions(path: str) -> dict:
-    """Find display dimensions for Telegram's inline video preview."""
-    try:
-        output = subprocess.run(
-            [
-                "ffprobe", "-v", "error", "-select_streams", "V:0",
-                "-show_entries", "stream=width,height,sample_aspect_ratio:stream_side_data=rotation:stream_tags=rotate",
-                "-of", "json", path,
-            ],
-            capture_output=True, text=True, timeout=10, check=True,
-        )
-        stream = json.loads(output.stdout)["streams"][0]
-        width, height = int(stream["width"]), int(stream["height"])
-        aspect = stream.get("sample_aspect_ratio", "1:1")
-        if aspect not in ("N/A", "0:1"):
-            width = round(width * Fraction(aspect.replace(":", "/")))
-        rotation = next((item["rotation"] for item in stream.get("side_data_list", []) if "rotation" in item),
-                        stream.get("tags", {}).get("rotate", 0))
-        if abs(int(rotation)) % 180 == 90:
-            width, height = height, width
-        if width > 0 and height > 0:
-            return {"width": width, "height": height}
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError):
-        logging.warning("Could not determine Telegram video dimensions.")
-    return {}
+def prepare_video(path: str) -> tuple[str, dict[str, int], bool]:
+    """Choose a file to upload, its display dimensions, and whether it supports streaming."""
+    if not path or not os.path.exists(path):
+        return path, {}, False
+
+    container, video, audio = _probe(path)
+    dimensions = _display_dimensions(video)
+    size = os.path.getsize(path)
+    compatible_video = (
+        size <= TELEGRAM_UPLOAD_LIMIT
+        and video.get("codec_name") == "h264"
+        and video.get("pix_fmt") == "yuv420p"
+        and 0 < (video.get("level") or 0) <= 42
+    )
+    if (
+        compatible_video
+        and all(codec == "aac" for codec in audio)
+        and path.lower().endswith(".mp4")
+        and "mp4" in container.get("format_name", "").split(",")
+        and container.get("tags", {}).get("major_brand", "").strip() != "qt"
+        and _has_fast_start(path, size)
+    ):
+        return path, dimensions, True
+
+    output = _convert_video(path, copy_video=compatible_video, copy_audio=not audio or audio[0] == "aac")
+    if output == path:
+        return path, dimensions, False
+    _, converted_video, _ = _probe(output)
+    return output, _display_dimensions(converted_video), True

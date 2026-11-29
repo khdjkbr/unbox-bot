@@ -16,7 +16,7 @@ from services.facebook import download_facebook
 from services.twitter import download_twitter
 from services.youtube import download_youtube
 from services.database import add_user, increment_download, get_user_and_global_stats
-from services.converter import convert_for_ios, video_dimensions
+from services.converter import TELEGRAM_UPLOAD_LIMIT, prepare_video
 
 router = Router()
 
@@ -120,26 +120,23 @@ async def handle_links(message: Message):
                     reply_parameters=reply_parameters,
                 )
             else:
-                # Agar video bo'lsa: iPhone uchun H.264 formatlash
                 source_path = file_path
-                conversion = asyncio.create_task(asyncio.to_thread(convert_for_ios, source_path))
+                preparation = asyncio.create_task(asyncio.to_thread(prepare_video, source_path))
                 try:
-                    file_path = await asyncio.shield(conversion)
+                    file_path, dimensions, streaming = await asyncio.shield(preparation)
                 except asyncio.CancelledError:
-                    file_path = await conversion
+                    file_path, _, _ = await preparation
                     raise
                 finally:
                     if file_path != source_path:
                         cleanup.callback(remove_download, file_path)
 
-                file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
-                if file_size_mb > 50:
+                if os.path.getsize(file_path) > TELEGRAM_UPLOAD_LIMIT:
                     await report_download_error(
                         message, progress, "❌ Fayl hajmi Telegram cheklovidan (50 MB) oshib ketdi."
                     )
                     return
 
-                dimensions = await asyncio.to_thread(video_dimensions, file_path)
                 video_file = types.FSInputFile(file_path)
                 upload_at = monotonic()
                 await message.answer_video(
@@ -147,7 +144,7 @@ async def handle_links(message: Message):
                     caption=PROMO_CAPTION,
                     parse_mode="HTML",
                     reply_parameters=reply_parameters,
-                    supports_streaming=True,
+                    supports_streaming=streaming,
                     **dimensions,
                 )
 
