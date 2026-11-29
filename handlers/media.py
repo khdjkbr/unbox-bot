@@ -196,7 +196,10 @@ async def handle_links(message: Message):
         "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload %.2fs)",
         platform, started_at - received_at, download_seconds, preparation_seconds, upload_seconds,
     )
-    await update_progress(progress, f"{upload_status}✅ Telegramga yuborildi ({upload_seconds:.1f} soniya)")
+    if progress:
+        with suppress(TelegramAPIError, TimeoutError):
+            async with asyncio.timeout(1.5):
+                await progress.delete()
     if user_id:
         try:
             increment_download(user_id)

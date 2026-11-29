@@ -48,7 +48,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'file.mp4'
             path.write_bytes(b'video')
-            progress = SimpleNamespace(edit_text=AsyncMock())
+            progress = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
             message = SimpleNamespace(
                 text='https://www.instagram.com/reel/test/', caption=None,
                 message_id=10,
@@ -65,6 +65,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                  patch.object(media, 'increment_download') as increment:
                 await media.handle_links(message)
                 increment.assert_not_called()
+                progress.delete.assert_not_awaited()
                 self.assertEqual(progress.edit_text.await_count, 2)
                 self.assertIn("📤 Telegramga yuborilmoqda", progress.edit_text.await_args_list[0].args[0])
                 self.assertIn("Telegramga yuborib", progress.edit_text.await_args.args[0])
@@ -121,6 +122,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             converted.write_bytes(b"converted")
 
             async def upload(**kwargs):
+                progress.delete.assert_not_awaited()
                 self.assertTrue(source.exists())
                 self.assertEqual(kwargs["video"].path, str(converted))
                 self.assertEqual(kwargs["reply_parameters"].message_id, 10)
@@ -153,16 +155,15 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
                 await media.handle_links(message)
             prepare.assert_awaited_once_with(str(source))
             increment.assert_called_once_with(123)
-            progress.delete.assert_not_awaited()
+            progress.delete.assert_awaited_once()
             initial_status = message.answer.await_args.args[0]
             self.assertIn("📥 Fayl manbadan yuklab olinmoqda", initial_status)
             status_updates = [call.args[0] for call in progress.edit_text.await_args_list]
-            self.assertEqual(len(status_updates), 3)
+            self.assertEqual(len(status_updates), 2)
             self.assertIn("✅ Yuklab olindi (", status_updates[0])
             self.assertIn("⚙️ Video Telegram uchun tayyorlanmoqda", status_updates[0])
             self.assertIn("⚙️ Video tayyorlandi (", status_updates[1])
             self.assertIn("📤 Telegramga yuborilmoqda", status_updates[1])
-            self.assertIn("✅ Telegramga yuborildi (", status_updates[2])
 
     async def test_rate_limited_progress_edit_does_not_abort_delivery(self):
         progress = SimpleNamespace(edit_text=AsyncMock(side_effect=TelegramRetryAfter(
