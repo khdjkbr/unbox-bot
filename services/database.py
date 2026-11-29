@@ -3,12 +3,29 @@ import os
 from contextlib import contextmanager
 from datetime import datetime
 import json
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from config import SUPABASE_URL, SUPABASE_KEY
 
 # Render's default filesystem is ephemeral. Set DATABASE_PATH to a mounted
 # persistent disk (for example /var/data/bot_database.db) in production.
 DB_PATH = os.getenv("DATABASE_PATH", "downloads/bot_database.db")
+DURABLE_DATABASE_URL = os.getenv("DURABLE_DATABASE_URL")
+DURABLE_DATABASE_TOKEN = os.getenv("DURABLE_DATABASE_TOKEN")
+durable_database_opener = build_opener(ProxyHandler({}))
+
+
+def _durable_database(operation, **payload):
+    request = Request(
+        f"{DURABLE_DATABASE_URL.rstrip('/')}/{operation}",
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {DURABLE_DATABASE_TOKEN}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with durable_database_opener.open(request, timeout=5) as response:
+        return json.load(response)
 
 def _remote():
     return bool(SUPABASE_URL and SUPABASE_KEY)
@@ -34,6 +51,9 @@ def get_connection():
         conn.close()
 
 def init_db():
+    if DURABLE_DATABASE_URL:
+        _durable_database("ready")
+        return
     if _remote():
         return
     with get_connection() as conn:
@@ -50,6 +70,10 @@ def init_db():
 
 def add_user(user_id: int, username: str = None):
     if not user_id:
+        return
+    if DURABLE_DATABASE_URL:
+        _durable_database("add-user", user_id=user_id, username=username,
+                          today=datetime.now().strftime("%Y-%m-%d"))
         return
     if _remote():
         _api("users", "POST", {"user_id": user_id, "username": username,
@@ -71,6 +95,9 @@ def add_user(user_id: int, username: str = None):
 def increment_download(user_id: int):
     if not user_id:
         return
+    if DURABLE_DATABASE_URL:
+        _durable_database("increment-download", user_id=user_id)
+        return
     if _remote():
         rows = _api("users", params=f"?user_id=eq.{user_id}&select=downloads_count")
         if rows:
@@ -88,6 +115,8 @@ def increment_download(user_id: int):
         conn.commit()
 
 def get_user_and_global_stats(user_id: int):
+    if DURABLE_DATABASE_URL:
+        return _durable_database("user-stats", user_id=user_id)
     if _remote():
         users = _api("users", params="?select=downloads_count")
         mine = _api("users", params=f"?user_id=eq.{user_id}&select=downloads_count")
@@ -119,6 +148,8 @@ def get_user_and_global_stats(user_id: int):
         }
 
 def get_stats():
+    if DURABLE_DATABASE_URL:
+        return _durable_database("stats", today=datetime.now().strftime("%Y-%m-%d"))
     if _remote():
         users = _api("users", params="?select=joined_at,downloads_count")
         today = datetime.now().strftime("%Y-%m-%d")

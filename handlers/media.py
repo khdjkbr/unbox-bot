@@ -2,6 +2,7 @@ import os
 import asyncio
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from time import monotonic
 from services.links import extract_link
 import logging
 from aiogram import Router, F, types
@@ -65,6 +66,7 @@ async def handle_links(message: Message):
     if not match:
         return
     url, platform = match
+    received_at = monotonic()
 
     # Foydalanuvchini bazaga qo'shish
     user_id = message.from_user.id if message.from_user else (message.sender_chat.id if message.sender_chat else 0)
@@ -92,6 +94,7 @@ async def handle_links(message: Message):
             progress = await message.answer("⏳ Havola qabul qilindi, video yuklanmoqda…")
         await message.bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
         with ExitStack() as cleanup:
+            started_at = monotonic()
             if platform == "youtube":
                 file_path = await download_youtube(url)
             elif platform == "tiktok":
@@ -102,6 +105,7 @@ async def handle_links(message: Message):
                 file_path = await download_twitter(url)
             else:
                 file_path = await download_instagram(url)
+            downloaded_at = monotonic()
             cleanup.callback(remove_download, file_path)
 
             reply_parameters = types.ReplyParameters(
@@ -110,6 +114,7 @@ async def handle_links(message: Message):
             # Agar rasm (foto-stories) bo'lsa:
             if file_path.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
                 photo_file = types.FSInputFile(file_path)
+                upload_at = monotonic()
                 await message.answer_photo(
                     photo=photo_file, caption=PROMO_CAPTION, parse_mode="HTML",
                     reply_parameters=reply_parameters,
@@ -136,6 +141,7 @@ async def handle_links(message: Message):
 
                 dimensions = await asyncio.to_thread(video_dimensions, file_path)
                 video_file = types.FSInputFile(file_path)
+                upload_at = monotonic()
                 await message.answer_video(
                     video=video_file,
                     caption=PROMO_CAPTION,
@@ -145,6 +151,11 @@ async def handle_links(message: Message):
                     **dimensions,
                 )
 
+        logging.info(
+            "Khoji media sent: %s (setup %.2fs, download %.2fs, prepare %.2fs, upload/cleanup %.2fs)",
+            platform, started_at - received_at, downloaded_at - started_at,
+            upload_at - downloaded_at, monotonic() - upload_at,
+        )
         if user_id:
             increment_download(user_id)
         
